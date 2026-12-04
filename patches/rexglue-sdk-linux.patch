@@ -1,0 +1,626 @@
+diff --git a/cmake/rexglue_helpers.cmake b/cmake/rexglue_helpers.cmake
+index d26ad0e9..195b2122 100644
+--- a/cmake/rexglue_helpers.cmake
++++ b/cmake/rexglue_helpers.cmake
+@@ -23,10 +23,6 @@ function(rexglue_apply_target_settings target_name)
+     endif()
+ 
+     if(UNIX AND NOT APPLE)
+-        find_package(PkgConfig REQUIRED)
+-        pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
+-        target_include_directories(${target_name} PRIVATE ${GTK3_INCLUDE_DIRS})
+-        target_link_libraries(${target_name} PRIVATE ${GTK3_LIBRARIES})
+         # Large executable support
+         if(_rexglue_target_processor MATCHES "x86_64|AMD64")
+             target_link_options(${target_name} PRIVATE -Wl,--no-relax)
+@@ -59,12 +55,9 @@ function(rexglue_configure_target target_name)
+     if(WIN32)
+         target_sources(${target_name} PRIVATE
+             ${REXGLUE_SHARE_DIR}/windowed_app_main_win.cpp)
+-    elseif(APPLE)
+-        target_sources(${target_name} PRIVATE
+-            ${REXGLUE_SHARE_DIR}/windowed_app_main_sdl.cpp)
+     else()
+         target_sources(${target_name} PRIVATE
+-            ${REXGLUE_SHARE_DIR}/windowed_app_main_posix.cpp)
++            ${REXGLUE_SHARE_DIR}/windowed_app_main_sdl.cpp)
+     endif()
+ 
+     target_sources(${target_name} PRIVATE
+diff --git a/include/rex/ui/file_dialog_sdl.h b/include/rex/ui/file_dialog_sdl.h
+new file mode 100644
+index 00000000..5208df9e
+--- /dev/null
++++ b/include/rex/ui/file_dialog_sdl.h
+@@ -0,0 +1,16 @@
++#pragma once
++
++#include <filesystem>
++
++#include <SDL3/SDL_dialog.h>
++
++namespace rex::ui {
++
++// Modal "open file" dialog through SDL (xdg-desktop-portal, zenity fallback on
++// Linux). Blocks the calling (main) thread while pumping SDL events. Returns an
++// empty path on cancel or when no dialog backend is available.
++std::filesystem::path ShowOpenFileDialogSDL(const char* title,
++                                            const SDL_DialogFileFilter* filters,
++                                            int filter_count);
++
++}  // namespace rex::ui
+diff --git a/include/rex/ui/surface.h b/include/rex/ui/surface.h
+index 0edf9916..14720af0 100644
+--- a/include/rex/ui/surface.h
++++ b/include/rex/ui/surface.h
+@@ -30,6 +30,7 @@ class Surface {
+     // Android.
+     kTypeIndex_AndroidNativeWindow,
+     // GNU/Linux.
++    kTypeIndex_WaylandWindow,
+     kTypeIndex_XcbWindow,
+     // Windows.
+     kTypeIndex_Win32Hwnd,
+@@ -39,6 +40,7 @@ class Surface {
+   using TypeFlags = uint32_t;
+   enum : TypeFlags {
+     kTypeFlag_AndroidNativeWindow = TypeFlags(1) << kTypeIndex_AndroidNativeWindow,
++    kTypeFlag_WaylandWindow = TypeFlags(1) << kTypeIndex_WaylandWindow,
+     kTypeFlag_XcbWindow = TypeFlags(1) << kTypeIndex_XcbWindow,
+     kTypeFlag_SDLMetalView = TypeFlags(1) << kTypeIndex_SDLMetalView,
+     kTypeFlag_Win32Hwnd = TypeFlags(1) << kTypeIndex_Win32Hwnd,
+diff --git a/include/rex/ui/surface_gnulinux.h b/include/rex/ui/surface_gnulinux.h
+index 668993c1..447678ed 100644
+--- a/include/rex/ui/surface_gnulinux.h
++++ b/include/rex/ui/surface_gnulinux.h
+@@ -10,6 +10,8 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <memory>
++
+ #include <rex/ui/surface.h>
+ 
+ #include <xcb/xcb.h>
+@@ -21,6 +23,9 @@ class XcbWindowSurface final : public Surface {
+  public:
+   explicit XcbWindowSurface(xcb_connection_t* connection, xcb_window_t window)
+       : connection_(connection), window_(window) {}
++  // `xlib_display` is an Xlib `Display*`; kept opaque so Xlib macros stay out of callers.
++  static std::unique_ptr<XcbWindowSurface> FromXlibDisplay(void* xlib_display,
++                                                           xcb_window_t window);
+   TypeIndex GetType() const override { return kTypeIndex_XcbWindow; }
+   xcb_connection_t* connection() const { return connection_; }
+   xcb_window_t window() const { return window_; }
+diff --git a/include/rex/ui/surface_sdl.h b/include/rex/ui/surface_sdl.h
+index ccf7c10b..5ad3ca7e 100644
+--- a/include/rex/ui/surface_sdl.h
++++ b/include/rex/ui/surface_sdl.h
+@@ -5,6 +5,9 @@
+ #include <SDL3/SDL_metal.h>
+ #include <SDL3/SDL_video.h>
+ 
++struct wl_display;
++struct wl_surface;
++
+ namespace rex {
+ namespace ui {
+ 
+@@ -27,5 +30,24 @@ class SDLMetalViewSurface final : public Surface {
+   void* metal_layer_;
+ };
+ 
++// Native Wayland surface of an SDL window (SDL picks the Wayland video driver).
++class SDLWaylandSurface final : public Surface {
++ public:
++  explicit SDLWaylandSurface(SDL_Window* window, wl_display* display, wl_surface* surface)
++      : window_(window), display_(display), surface_(surface) {}
++
++  TypeIndex GetType() const override { return kTypeIndex_WaylandWindow; }
++  wl_display* display() const { return display_; }
++  wl_surface* surface() const { return surface_; }
++
++ protected:
++  bool GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const override;
++
++ private:
++  SDL_Window* window_;
++  wl_display* display_;
++  wl_surface* surface_;
++};
++
+ }  // namespace ui
+ }  // namespace rex
+diff --git a/include/rex/ui/vulkan/api.h b/include/rex/ui/vulkan/api.h
+index 94ab7f29..994575a1 100644
+--- a/include/rex/ui/vulkan/api.h
++++ b/include/rex/ui/vulkan/api.h
+@@ -36,6 +36,9 @@
+ #ifndef VK_USE_PLATFORM_XCB_KHR
+ #define VK_USE_PLATFORM_XCB_KHR
+ #endif
++#ifndef VK_USE_PLATFORM_WAYLAND_KHR
++#define VK_USE_PLATFORM_WAYLAND_KHR
++#endif
+ #endif
+ 
+ #if REX_PLATFORM_MAC
+diff --git a/include/rex/ui/vulkan/functions/instance_khr_wayland_surface.inc b/include/rex/ui/vulkan/functions/instance_khr_wayland_surface.inc
+new file mode 100644
+index 00000000..c1715f5a
+--- /dev/null
++++ b/include/rex/ui/vulkan/functions/instance_khr_wayland_surface.inc
+@@ -0,0 +1,2 @@
++// VK_KHR_wayland_surface functions used in ReXGlue.
++XE_UI_VULKAN_FUNCTION(vkCreateWaylandSurfaceKHR)
+diff --git a/include/rex/ui/vulkan/instance.h b/include/rex/ui/vulkan/instance.h
+index 5da90734..59f2ab49 100644
+--- a/include/rex/ui/vulkan/instance.h
++++ b/include/rex/ui/vulkan/instance.h
+@@ -58,6 +58,10 @@ class VulkanInstance {
+     // VK_KHR_xcb_surface (#6)
+ #ifdef VK_USE_PLATFORM_XCB_KHR
+ #include <rex/ui/vulkan/functions/instance_khr_xcb_surface.inc>
++#endif
++    // VK_KHR_wayland_surface (#7)
++#ifdef VK_USE_PLATFORM_WAYLAND_KHR
++#include <rex/ui/vulkan/functions/instance_khr_wayland_surface.inc>
+ #endif
+     // VK_KHR_android_surface (#9)
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+@@ -90,6 +94,9 @@ class VulkanInstance {
+ #ifdef VK_USE_PLATFORM_XCB_KHR
+     bool ext_KHR_xcb_surface = false;  // #6
+ #endif
++#ifdef VK_USE_PLATFORM_WAYLAND_KHR
++    bool ext_KHR_wayland_surface = false;  // #7
++#endif
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+     bool ext_KHR_android_surface = false;  // #9
+ #endif
+diff --git a/include/rex/ui/windowed_app_context_sdl.h b/include/rex/ui/windowed_app_context_sdl.h
+index 2081ea00..c687ec54 100644
+--- a/include/rex/ui/windowed_app_context_sdl.h
++++ b/include/rex/ui/windowed_app_context_sdl.h
+@@ -18,6 +18,8 @@ class SDLWindowedAppContext final : public WindowedAppContext {
+   void PlatformQuitFromUIThread() override;
+ 
+   int RunMainLoop();
++  // Drains queued SDL events without blocking, for modal loops that bypass RunMainLoop.
++  void PumpEvents();
+ 
+  private:
+   void DispatchEvent(const SDL_Event& event);
+diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+index 8b4b31de..a924c7ec 100644
+--- a/src/ui/CMakeLists.txt
++++ b/src/ui/CMakeLists.txt
+@@ -75,10 +75,14 @@ elseif(APPLE)
+         windowed_app_context_sdl.cpp
+     )
+ else()
++    # SDL3 window: native Wayland when available, X11 otherwise (SDL_VIDEO_DRIVER=x11 forces it).
++    # window_gtk.cpp / windowed_app_context_gtk.cpp are the older Xwayland-only backend.
+     set(REXUI_PLATFORM_SOURCES
+         surface_gnulinux.cpp
+-        window_gtk.cpp
+-        windowed_app_context_gtk.cpp
++        file_dialog_sdl.cpp
++        surface_sdl.cpp
++        window_sdl.cpp
++        windowed_app_context_sdl.cpp
+     )
+ endif()
+ 
+@@ -158,15 +162,13 @@ elseif(APPLE)
+     target_link_libraries(rexui PUBLIC SDL3::SDL3)
+ else()
+     find_package(PkgConfig REQUIRED)
+-    pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
+     pkg_check_modules(X11_XCB REQUIRED x11-xcb)
+ 
+     target_include_directories(rexui PRIVATE
+-        ${GTK3_INCLUDE_DIRS}
+         ${X11_XCB_INCLUDE_DIRS}
+     )
+     target_link_libraries(rexui PUBLIC
+-        ${GTK3_LIBRARIES}
++        SDL3::SDL3
+         ${X11_XCB_LIBRARIES}
+     )
+ endif()
+diff --git a/src/ui/file_dialog_sdl.cpp b/src/ui/file_dialog_sdl.cpp
+new file mode 100644
+index 00000000..993072c7
+--- /dev/null
++++ b/src/ui/file_dialog_sdl.cpp
+@@ -0,0 +1,53 @@
++#include <rex/ui/file_dialog_sdl.h>
++
++#include <atomic>
++#include <string>
++
++#include <rex/logging.h>
++
++#include <SDL3/SDL_events.h>
++#include <SDL3/SDL_properties.h>
++#include <SDL3/SDL_timer.h>
++
++namespace rex::ui {
++
++namespace {
++
++struct DialogState {
++  std::string path;
++  std::atomic<bool> done{false};
++};
++
++void OnDialogDone(void* userdata, const char* const* filelist, int /*filter*/) {
++  auto* state = static_cast<DialogState*>(userdata);
++  if (!filelist) {
++    REXLOG_ERROR("File dialog failed: {}", SDL_GetError());
++  } else if (filelist[0]) {
++    state->path = filelist[0];
++  }
++  state->done.store(true, std::memory_order_release);
++}
++
++}  // namespace
++
++std::filesystem::path ShowOpenFileDialogSDL(const char* title,
++                                            const SDL_DialogFileFilter* filters,
++                                            int filter_count) {
++  DialogState state;
++  const SDL_PropertiesID props = SDL_CreateProperties();
++  SDL_SetStringProperty(props, SDL_PROP_FILE_DIALOG_TITLE_STRING, title);
++  SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_FILTERS_POINTER,
++                         const_cast<SDL_DialogFileFilter*>(filters));
++  SDL_SetNumberProperty(props, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER, filter_count);
++  SDL_ShowFileDialogWithProperties(SDL_FILEDIALOG_OPENFILE, OnDialogDone, &state, props);
++  // The callback may arrive on another thread; the portal backend needs the
++  // main thread to keep pumping events until it does.
++  while (!state.done.load(std::memory_order_acquire)) {
++    SDL_PumpEvents();
++    SDL_Delay(10);
++  }
++  SDL_DestroyProperties(props);
++  return std::filesystem::path(state.path);
++}
++
++}  // namespace rex::ui
+diff --git a/src/ui/surface_gnulinux.cpp b/src/ui/surface_gnulinux.cpp
+index a6ea800d..f4a4d464 100644
+--- a/src/ui/surface_gnulinux.cpp
++++ b/src/ui/surface_gnulinux.cpp
+@@ -13,6 +13,8 @@
+ 
+ #include <rex/ui/surface_gnulinux.h>
+ 
++#include <X11/Xlib-xcb.h>
++
+ namespace rex {
+ namespace ui {
+ 
+@@ -28,5 +30,11 @@ bool XcbWindowSurface::GetSizeImpl(uint32_t& width_out, uint32_t& height_out) co
+   return true;
+ }
+ 
++std::unique_ptr<XcbWindowSurface> XcbWindowSurface::FromXlibDisplay(void* xlib_display,
++                                                                    xcb_window_t window) {
++  return std::make_unique<XcbWindowSurface>(
++      XGetXCBConnection(static_cast<Display*>(xlib_display)), window);
++}
++
+ }  // namespace ui
+ }  // namespace rex
+diff --git a/src/ui/surface_sdl.cpp b/src/ui/surface_sdl.cpp
+index 744e075d..fe23f822 100644
+--- a/src/ui/surface_sdl.cpp
++++ b/src/ui/surface_sdl.cpp
+@@ -3,10 +3,12 @@
+ namespace rex {
+ namespace ui {
+ 
+-bool SDLMetalViewSurface::GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const {
++namespace {
++
++bool GetSDLWindowPixelSize(SDL_Window* window, uint32_t& width_out, uint32_t& height_out) {
+   int width = 0;
+   int height = 0;
+-  if (!window_ || !SDL_GetWindowSizeInPixels(window_, &width, &height) || width <= 0 ||
++  if (!window || !SDL_GetWindowSizeInPixels(window, &width, &height) || width <= 0 ||
+       height <= 0) {
+     width_out = 0;
+     height_out = 0;
+@@ -17,5 +19,15 @@ bool SDLMetalViewSurface::GetSizeImpl(uint32_t& width_out, uint32_t& height_out)
+   return true;
+ }
+ 
++}  // namespace
++
++bool SDLMetalViewSurface::GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const {
++  return GetSDLWindowPixelSize(window_, width_out, height_out);
++}
++
++bool SDLWaylandSurface::GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const {
++  return GetSDLWindowPixelSize(window_, width_out, height_out);
++}
++
+ }  // namespace ui
+ }  // namespace rex
+diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
+index 1e054740..744d840d 100644
+--- a/src/ui/vulkan/vulkan_instance.cpp
++++ b/src/ui/vulkan/vulkan_instance.cpp
+@@ -135,6 +135,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+     requested_extensions.emplace("VK_KHR_xcb_surface",
+                                  &vulkan_instance->extensions_.ext_KHR_xcb_surface);
+ #endif
++#ifdef VK_USE_PLATFORM_WAYLAND_KHR
++    // #7.
++    requested_extensions.emplace("VK_KHR_wayland_surface",
++                                 &vulkan_instance->extensions_.ext_KHR_wayland_surface);
++#endif
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+     // #9.
+     requested_extensions.emplace("VK_KHR_android_surface",
+@@ -403,6 +408,11 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+ #include <rex/ui/vulkan/functions/instance_khr_xcb_surface.inc>
+   }
+ #endif
++#ifdef VK_USE_PLATFORM_WAYLAND_KHR
++  if (vulkan_instance->extensions_.ext_KHR_wayland_surface) {
++#include <rex/ui/vulkan/functions/instance_khr_wayland_surface.inc>
++  }
++#endif
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+   if (vulkan_instance->extensions_.ext_KHR_android_surface) {
+ #include <rex/ui/vulkan/functions/instance_khr_android_surface.inc>
+diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+index b404ec8a..b05d5966 100644
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -39,6 +39,7 @@
+ #endif
+ #if REX_PLATFORM_GNU_LINUX
+ #include <rex/ui/surface_gnulinux.h>
++#include <rex/ui/surface_sdl.h>
+ #endif
+ #if REX_PLATFORM_MAC
+ #include <rex/ui/surface_sdl.h>
+@@ -503,6 +504,9 @@ Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
+   if (instance_extensions.ext_KHR_xcb_surface) {
+     type_flags |= Surface::kTypeFlag_XcbWindow;
+   }
++  if (instance_extensions.ext_KHR_wayland_surface) {
++    type_flags |= Surface::kTypeFlag_WaylandWindow;
++  }
+ #endif
+ #if REX_PLATFORM_MAC
+   if (instance_extensions.ext_EXT_metal_surface) {
+@@ -898,6 +902,17 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+         vulkan_surface_create_result = ifn.vkCreateXcbSurfaceKHR(
+             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
+       } break;
++      case Surface::kTypeIndex_WaylandWindow: {
++        auto& wayland_surface = static_cast<const SDLWaylandSurface&>(new_surface);
++        VkWaylandSurfaceCreateInfoKHR surface_create_info;
++        surface_create_info.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR;
++        surface_create_info.pNext = nullptr;
++        surface_create_info.flags = 0;
++        surface_create_info.display = wayland_surface.display();
++        surface_create_info.surface = wayland_surface.surface();
++        vulkan_surface_create_result = ifn.vkCreateWaylandSurfaceKHR(
++            instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
++      } break;
+ #endif
+ #if REX_PLATFORM_WIN32
+       case Surface::kTypeIndex_Win32Hwnd: {
+diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+index 5a0f46f5..8601afa8 100644
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -13,6 +13,9 @@
+ #include <rex/logging.h>
+ #include <rex/platform.h>
+ #include <rex/ui/surface_sdl.h>
++#if REX_PLATFORM_GNU_LINUX
++#include <rex/ui/surface_gnulinux.h>
++#endif
+ #include <rex/ui/virtual_key.h>
+ 
+ #include <SDL3/SDL_hints.h>
+@@ -436,7 +439,9 @@ bool SDLWindow::OpenImpl() {
+   }
+ 
+   WindowMap().emplace(SDL_GetWindowID(window_), this);
++  REXLOG_INFO("SDLWindow: video driver '{}'", SDL_GetCurrentVideoDriver());
+ 
++#if REX_PLATFORM_MAC
+   metal_view_ = SDL_Metal_CreateView(window_);
+   if (!metal_view_) {
+     REXLOG_ERROR("SDLWindow: Failed to create Metal view: {}", SDL_GetError());
+@@ -455,6 +460,7 @@ bool SDLWindow::OpenImpl() {
+     window_ = nullptr;
+     return false;
+   }
++#endif
+ 
+   dpi_ = QueryDpi();
+   SDL_ShowWindow(window_);
+@@ -541,10 +547,47 @@ void SDLWindow::FocusImpl() {
+ }
+ 
+ std::unique_ptr<Surface> SDLWindow::CreateSurfaceImpl(Surface::TypeFlags allowed_types) {
++#if REX_PLATFORM_GNU_LINUX
++  if (!window_) {
++    return nullptr;
++  }
++  const SDL_PropertiesID props = SDL_GetWindowProperties(window_);
++  const char* driver = SDL_GetCurrentVideoDriver();
++  if (driver && std::string_view(driver) == "wayland") {
++    if (!(allowed_types & Surface::kTypeFlag_WaylandWindow)) {
++      return nullptr;
++    }
++    auto* display = static_cast<wl_display*>(
++        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr));
++    auto* surface = static_cast<wl_surface*>(
++        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr));
++    if (!display || !surface) {
++      REXLOG_ERROR("SDLWindow: Wayland window has no wl_display/wl_surface");
++      return nullptr;
++    }
++    return std::make_unique<SDLWaylandSurface>(window_, display, surface);
++  }
++  if (driver && std::string_view(driver) == "x11") {
++    if (!(allowed_types & Surface::kTypeFlag_XcbWindow)) {
++      return nullptr;
++    }
++    void* display =
++        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
++    const auto xid = xcb_window_t(SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0));
++    if (!display || !xid) {
++      REXLOG_ERROR("SDLWindow: X11 window has no Display/XID");
++      return nullptr;
++    }
++    return XcbWindowSurface::FromXlibDisplay(display, xid);
++  }
++  REXLOG_ERROR("SDLWindow: Unsupported SDL video driver '{}'", driver ? driver : "(none)");
++  return nullptr;
++#else
+   if (!(allowed_types & Surface::kTypeFlag_SDLMetalView)) {
+     return nullptr;
+   }
+   return std::make_unique<SDLMetalViewSurface>(window_, metal_view_, metal_layer_);
++#endif
+ }
+ 
+ void SDLWindow::RequestPaintImpl() {
+diff --git a/src/ui/windowed_app_context_sdl.cpp b/src/ui/windowed_app_context_sdl.cpp
+index 74af109d..98ea0e99 100644
+--- a/src/ui/windowed_app_context_sdl.cpp
++++ b/src/ui/windowed_app_context_sdl.cpp
+@@ -50,6 +50,13 @@ int SDLWindowedAppContext::RunMainLoop() {
+   return EXIT_SUCCESS;
+ }
+ 
++void SDLWindowedAppContext::PumpEvents() {
++  SDL_Event event;
++  while (!HasQuitFromUIThread() && SDL_PollEvent(&event)) {
++    DispatchEvent(event);
++  }
++}
++
+ void SDLWindowedAppContext::DispatchEvent(const SDL_Event& event) {
+   if (event.type == kPendingFunctionsEvent) {
+     pending_functions_event_queued_ = false;
+diff --git a/src/ui/windowed_app_main_sdl.cpp b/src/ui/windowed_app_main_sdl.cpp
+index a8bfad93..1d6ea026 100644
+--- a/src/ui/windowed_app_main_sdl.cpp
++++ b/src/ui/windowed_app_main_sdl.cpp
+@@ -4,6 +4,7 @@
+ #include <map>
+ #include <memory>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ #include <rex/cvar.h>
+@@ -14,6 +15,24 @@
+ 
+ #include <SDL3/SDL.h>
+ 
++#if REX_PLATFORM_GNU_LINUX
++namespace {
++
++// Steam Input feeds its virtual gamepad only while it sees the game focused,
++// and Steam tracks that through X11: a native Wayland window never counts as
++// focused, so the virtual pad stays silent. The physical controller keeps
++// reporting, so on a Wayland desktop read it instead of the virtual pad.
++// Gamescope tracks focus itself, so Steam's routing stays there.
++bool SteamOnWaylandDesktop() {
++  const char* video_driver = std::getenv("SDL_VIDEO_DRIVER");
++  return std::getenv("SteamGameId") && std::getenv("WAYLAND_DISPLAY") &&
++         !std::getenv("GAMESCOPE_WAYLAND_DISPLAY") &&
++         !(video_driver && std::string_view(video_driver) == "x11");
++}
++
++}  // namespace
++#endif
++
+ int main(int argc, char** argv) {
+   auto remaining = rex::cvar::Init(argc, argv);
+   rex::cvar::ApplyEnvironment();
+@@ -26,6 +45,21 @@ int main(int argc, char** argv) {
+   SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY, "1");
+ #endif
+ 
++#if REX_PLATFORM_GNU_LINUX
++  // SDL turns SIGINT/SIGTERM into SDL_EVENT_QUIT, which skips the window-close
++  // path (title termination) and leaves shutdown joining a live guest thread.
++  // Keep the default signal behavior, as with the GTK backend.
++  SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
++  if (SteamOnWaylandDesktop()) {
++    // SDL reads this one straight from the process environment.
++    setenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "0", 1);
++    // Steam lists the controllers it took over here. Its overlay preload reads
++    // the variable too and hides matching devices, so clear the variable itself;
++    // the override beats SDL's own copy of the environment.
++    setenv("SDL_GAMECONTROLLER_IGNORE_DEVICES", "", 1);
++    SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES, "", SDL_HINT_OVERRIDE);
++  }
++#endif
+   if (!SDL_Init(SDL_INIT_VIDEO)) {
+     std::fprintf(stderr, "Failed to initialize SDL video: %s\n", SDL_GetError());
+     return EXIT_FAILURE;
+@@ -62,6 +96,11 @@ int main(int argc, char** argv) {
+   }
+ 
+   rex::ShutdownLogging();
++#if REX_PLATFORM_GNU_LINUX
++  // Guest threads that could not be cancelled may still be running; global
++  // static destruction under them can turn a clean quit into an abort.
++  std::_Exit(result);
++#endif
+   SDL_Quit();
+   return result;
+ }
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+index f076b0d4..3dd67528 100644
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -280,11 +280,18 @@ set(SDL_TEST OFF CACHE BOOL "" FORCE)
+ set(SDL_UNIX_CONSOLE_BUILD ON CACHE BOOL "" FORCE)
+ 
+ # Disable unused subsystems
+-if(APPLE)
++if(APPLE OR (UNIX AND NOT ANDROID))
+     set(SDL_VIDEO ON CACHE BOOL "" FORCE)
+ else()
+     set(SDL_VIDEO OFF CACHE BOOL "" FORCE)
+ endif()
++if(UNIX AND NOT APPLE AND NOT ANDROID)
++    # Host window: native Wayland, X11 fallback. Both dlopen'd at runtime.
++    set(SDL_WAYLAND        ON CACHE BOOL "" FORCE)
++    set(SDL_WAYLAND_SHARED ON CACHE BOOL "" FORCE)
++    set(SDL_X11            ON CACHE BOOL "" FORCE)
++    set(SDL_X11_SHARED     ON CACHE BOOL "" FORCE)
++endif()
+ set(SDL_RENDER OFF CACHE BOOL "" FORCE)
+ set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
+ set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
+@@ -293,7 +300,13 @@ set(SDL_FILESYSTEM OFF CACHE BOOL "" FORCE)
+ set(SDL_LOCALE OFF CACHE BOOL "" FORCE)
+ set(SDL_FILE OFF CACHE BOOL "" FORCE)
+ set(SDL_MISC OFF CACHE BOOL "" FORCE)
+-set(SDL_DIALOG OFF CACHE BOOL "" FORCE)
++if(UNIX AND NOT APPLE AND NOT ANDROID)
++    # File dialogs for the installers (xdg-desktop-portal / zenity); replaces GTK,
++    # which Steam Linux Runtime 4 does not ship.
++    set(SDL_DIALOG ON CACHE BOOL "" FORCE)
++else()
++    set(SDL_DIALOG OFF CACHE BOOL "" FORCE)
++endif()
+ set(SDL_TRAY OFF CACHE BOOL "" FORCE)
+ set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+ 

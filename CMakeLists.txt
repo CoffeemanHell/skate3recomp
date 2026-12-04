@@ -99,6 +99,27 @@ configure_file(
 set(REXSDK_DIR
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rexglue-sdk"
     CACHE PATH "Path to the rexglue SDK source tree")
+
+# Linux host support on top of the upstream SDK pin: native Wayland window
+# (SDL3), SDL3 file dialogs instead of GTK (Steam Linux Runtime 4 has no GTK),
+# and Steam controller input on Wayland. Applied once; skipped when present.
+set(SKATE3_SDK_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/patches/rexglue-sdk-linux.patch")
+execute_process(
+    COMMAND git apply --reverse --check "${SKATE3_SDK_PATCH}"
+    WORKING_DIRECTORY "${REXSDK_DIR}"
+    RESULT_VARIABLE _skate3_sdk_patch_present
+    OUTPUT_QUIET ERROR_QUIET)
+if(NOT _skate3_sdk_patch_present EQUAL 0)
+    execute_process(
+        COMMAND git apply "${SKATE3_SDK_PATCH}"
+        WORKING_DIRECTORY "${REXSDK_DIR}"
+        RESULT_VARIABLE _skate3_sdk_patch_result)
+    if(NOT _skate3_sdk_patch_result EQUAL 0)
+        message(FATAL_ERROR "Could not apply ${SKATE3_SDK_PATCH} to ${REXSDK_DIR}")
+    endif()
+    message(STATUS "Applied ${SKATE3_SDK_PATCH}")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SKATE3_SDK_PATCH}")
 set(SKATE3_GAME_DATA_ROOT
     "${CMAKE_CURRENT_SOURCE_DIR}/game"
     CACHE PATH "Path to an extracted Skate 3 retail game dump")
